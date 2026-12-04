@@ -10,10 +10,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # sürecin kendisi, gözettiği uygulamadan daha az şeye bağlı olmalı.
 add_executable(reflexwall-supervisor
     src/main.cpp
-    src/logger.cpp
-    src/options.cpp
-    src/childprocess.cpp
-    src/supervisor.cpp
+    src/logger.h src/logger.cpp
+    src/options.h src/options.cpp
+    src/childprocess.h src/childprocess.cpp
+    src/ipcchannel.h src/ipcchannel.cpp
+    src/supervisor.h src/supervisor.cpp
 )
 
 target_compile_definitions(reflexwall-supervisor PRIVATE
@@ -27,3 +28,8 @@ target_compile_options(reflexwall-supervisor PRIVATE
 
 include(GNUInstallDirs)
 install(TARGETS reflexwall-supervisor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# Hedef cihazda kosulacak kabul testleri: /usr/bin/reflexwall-supervisor-tests
+install(PROGRAMS tests/supervisor-tests.sh
+    DESTINATION ${CMAKE_INSTALL_BINDIR}
+    RENAME reflexwall-supervisor-tests)

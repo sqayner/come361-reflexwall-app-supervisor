@@ -97,6 +97,11 @@ bool parseOptions(int argc, char **argv, Options *out, std::string *error)
         } else if (a == "--max-restarts") {
             if (!needValue(argc, argv, i, "--max-restarts", error)) return false;
             if (!parseInt(argv[++i], &out->maxRestarts, "--max-restarts", error)) return false;
+        } else if (a == "--heartbeat-timeout") {
+            if (!needValue(argc, argv, i, "--heartbeat-timeout", error)) return false;
+            if (!parseDouble(argv[++i], &out->heartbeatTimeout, "--heartbeat-timeout", error)) return false;
+        } else if (a == "--no-ipc") {
+            out->ipc = false;
         } else if (a == "--no-restart-on-clean-exit") {
             out->restartOnCleanExit = false;
         } else if (a == "--once") {
@@ -156,6 +161,11 @@ void printUsage(FILE *out, const char *argv0)
 "  --no-restart-on-clean-exit  Uygulama 0 ile çıkarsa yeniden başlatmaz\n"
 "  --once                    Hiç yeniden başlatmaz, tek sefer çalıştırır (test)\n"
 "  --stop-timeout <sn>       SIGTERM'den sonra SIGKILL'e kadar beklenen süre (5)\n"
+"\n"
+"IPC / heartbeat:\n"
+"  --heartbeat-timeout <sn>  İlk heartbeat'ten sonra bu kadar sessizlik olursa\n"
+"                            uygulama donmuş sayılır ve öldürülür; 0 = kapalı (5)\n"
+"  --no-ipc                  socketpair açma (heartbeat ve arayüz logu da kapanır)\n"
 "\n"
 "Loglama:\n"
 "  --log-level <seviye>      debug|info|warn|error (varsayılan: info)\n"

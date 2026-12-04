@@ -76,6 +76,22 @@ void Logger::write(LogLevel lvl, const char *tag, const char *text)
         fprintf(file_, "%s [%s] %-3s | %s\n", stamp, logLevelName(lvl), tag, text);
         fflush(file_);
     }
+
+    LogRecord rec;
+    rec.time.assign(stamp + 11); // "YYYY-MM-DD " kısmını at: SS:DD:ss.mmm
+    rec.level = lvl;
+    rec.tag = tag;
+    rec.text = text;
+
+    backlog_.push_back(rec);
+    if (backlog_.size() > kBacklogSize)
+        backlog_.pop_front();
+
+    if (sink_ && !inSink_) {
+        inSink_ = true;
+        sink_(rec);
+        inSink_ = false;
+    }
 }
 
 void logf(LogLevel lvl, const char *tag, const char *fmt, ...)

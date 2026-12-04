@@ -3,11 +3,13 @@
 #include "logger.h"
 #include "options.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -59,6 +61,15 @@ std::vector<std::string> buildEnvironment(const Options &opt)
     for (const auto &kv : opt.env)
         apply(kv);
 
+    // Uygulama IPC kanalını bu değişkenden bulur.
+    if (opt.ipc)
+        apply("REFLEXWALL_IPC_FD=" + std::to_string(ChildProcess::kChildIpcFd));
+    else
+        env.erase(std::remove_if(env.begin(), env.end(), [](const std::string &kv) {
+                      return kv.compare(0, 18, "REFLEXWALL_IPC_FD=") == 0;
+                  }),
+                  env.end());
+
     return env;
 }
 
@@ -67,6 +78,15 @@ std::vector<std::string> buildEnvironment(const Options &opt)
 ChildProcess::~ChildProcess()
 {
     closeOutput();
+    if (ipcFd_ >= 0)
+        close(ipcFd_);
+}
+
+int ChildProcess::takeIpcFd()
+{
+    const int fd = ipcFd_;
+    ipcFd_ = -1;
+    return fd;
 }
 
 void ChildProcess::closeOutput()
@@ -98,20 +118,38 @@ bool ChildProcess::start(const Options &opt, std::string *error)
         argv.push_back(const_cast<char *>(s.c_str()));
     argv.push_back(nullptr);
 
-    // Önceki çalıştırmadan kalan pipe varsa kapat.
+    // Önceki çalıştırmadan kalanlar varsa kapat.
     closeOutput();
+    if (ipcFd_ >= 0) {
+        close(ipcFd_);
+        ipcFd_ = -1;
+    }
 
-    int fds[2] = { -1, -1 };
-    if (pipe2(fds, O_CLOEXEC) != 0) {
+    // 1) Çıktı pipe'ı: çocuğun stdout+stderr'i -> supervisor'ın logu.
+    //    --quiet-child'da pipe hiç açılmaz, çıktı /dev/null'a gider. (Pipe'ı
+    //    açıp okuma ucunu kapatmak, çocuğun ilk yazısında SIGPIPE ile ölmesine
+    //    yol açıyordu.)
+    int out[2] = { -1, -1 };
+    if (opt.logChildOutput && pipe2(out, O_CLOEXEC) != 0) {
         *error = std::string("pipe2: ") + strerror(errno);
+        return false;
+    }
+
+    // 2) IPC: çift yönlü socketpair. [0] supervisor'da kalır, [1] çocuğa gider.
+    //    SOCK_CLOEXEC: supervisor'ın ucu exec'te çocuktan otomatik kapanır.
+    int sv[2] = { -1, -1 };
+    if (opt.ipc && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        *error = std::string("socketpair: ") + strerror(errno);
+        if (out[0] >= 0) { close(out[0]); close(out[1]); }
         return false;
     }
 
     const pid_t pid = fork();
     if (pid < 0) {
         *error = std::string("fork: ") + strerror(errno);
-        close(fds[0]);
-        close(fds[1]);
+        for (int fd : { out[0], out[1], sv[0], sv[1] })
+            if (fd >= 0)
+                close(fd);
         return false;
     }
 
@@ -128,17 +166,26 @@ bool ChildProcess::start(const Options &opt, std::string *error)
         for (int sig : { SIGTERM, SIGINT, SIGHUP, SIGCHLD, SIGUSR1, SIGPIPE })
             signal(sig, SIG_DFL);
 
-        // stdin: /dev/null. stdout+stderr: pipe (dup2 O_CLOEXEC'i temizler).
-        const int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
+        // stdin: /dev/null. stdout+stderr: pipe ya da /dev/null.
+        // dup2 hedef fd'nin O_CLOEXEC bayrağını temizler, yani bunlar exec'ten
+        // sağ çıkar; kaynak fd'ler O_CLOEXEC olduğu için exec'te kapanır.
+        const int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0)
             dup2(devnull, STDIN_FILENO);
-            if (devnull > STDERR_FILENO)
-                close(devnull);
+        const int outFd = out[1] >= 0 ? out[1] : devnull;
+        if (outFd >= 0) {
+            dup2(outFd, STDOUT_FILENO);
+            dup2(outFd, STDERR_FILENO);
         }
-        dup2(fds[1], STDOUT_FILENO);
-        dup2(fds[1], STDERR_FILENO);
-        close(fds[1]);
-        close(fds[0]);
+
+        // IPC ucunu fd 3'e taşı. Bu adım stdio'dan SONRA: yukarıdaki fd'lerden
+        // biri tesadüfen 3 olabilir ve dup2 onu sessizce kapatırdı.
+        if (sv[1] >= 0) {
+            if (sv[1] == kChildIpcFd)
+                fcntl(kChildIpcFd, F_SETFD, 0); // dup2(3,3) bayrağı temizlemez
+            else
+                dup2(sv[1], kChildIpcFd);
+        }
 
         execve(opt.execPath.c_str(), argv.data(), envp.data());
 
@@ -154,23 +201,29 @@ bool ChildProcess::start(const Options &opt, std::string *error)
     }
 
     // ----- ebeveyn -----
-    close(fds[1]);
+    // Çocuğa ait uçları kapat: aksi hâlde çocuk ölse bile pipe'ta EOF
+    // görülmez, çünkü yazma ucu hâlâ bizde açık kalır.
+    if (out[1] >= 0)
+        close(out[1]);
+    if (sv[1] >= 0)
+        close(sv[1]);
+
     pid_ = pid;
-    outFd_ = fds[0];
+    outFd_ = out[0];
+    ipcFd_ = sv[0];
     pending_.clear();
 
     // Okuma ucu bloklamasın: drainOutput() poll'den sonra veri bitene kadar
     // okur ve EAGAIN ile döner. (Çocuğun yazma ucu bloklamaya devam eder.)
-    const int flags = fcntl(outFd_, F_GETFL, 0);
-    if (flags >= 0)
-        fcntl(outFd_, F_SETFL, flags | O_NONBLOCK);
+    if (outFd_ >= 0) {
+        const int flags = fcntl(outFd_, F_GETFL, 0);
+        if (flags >= 0)
+            fcntl(outFd_, F_SETFL, flags | O_NONBLOCK);
+    }
 
     // Yarış durumu: çocuk kendi setpgid'ini yapmadan önce sinyal göndermemiz
     // gerekebilir. Burada da ayarlayarak iki tarafın da kazanmasını sağlıyoruz.
     setpgid(pid, pid);
-
-    if (!opt.logChildOutput)
-        closeOutput();
 
     return true;
 }

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "childprocess.h"
+#include "ipcchannel.h"
+#include "logger.h"
 #include "options.h"
 
 namespace rw {
@@ -17,11 +19,16 @@ namespace rw {
 // Sinyal işleme self-pipe tekniği ile yapılır: işleyici yalnızca pipe'a bir
 // bayt yazar, gerçek iş ana döngüde yapılır.
 //
-// NOT (IPC / heartbeat): Uygulamanın "yaşıyorum" mesajı göndereceği IPC kanalı
-// bu sürümde YOK. Eklenince yeri waitForChildExit() döngüsüdür: oraya bir
-// "son heartbeat'ten beri X saniye geçti" kontrolü konup takılan (donmuş ama
-// ölmemiş) uygulama stopChild() ile öldürülebilir. Döngü zaten her 250 ms'de
-// bir uyanıyor, ek bir zamanlayıcı gerekmez.
+// IPC / heartbeat: uygulamayla bir socketpair üzerinden konuşulur (bkz.
+// ipcchannel.h). Uygulama saniyede bir "HB" gönderir, supervisor "ACK" ile
+// cevaplar ve kendi log satırlarını "LOG" olarak uygulamanın arayüzüne iletir.
+//
+// waitpid() yalnızca ÖLEN süreci görür. Donmuş ama yaşayan bir uygulamayı
+// (GUI thread'i kilitlenmiş, kill -STOP yemiş...) ancak heartbeat yakalar:
+// ilk heartbeat geldikten sonra --heartbeat-timeout kadar sessizlik olursa
+// uygulama donmuş sayılır ve SIGKILL ile öldürülür; sonrası normal çökme gibi
+// yeniden başlatmadır. SIGTERM değil SIGKILL, çünkü donmuş bir süreç kendi
+// SIGTERM işleyicisini çalıştıramaz.
 class Supervisor {
 public:
     explicit Supervisor(const Options &opt);
@@ -52,6 +59,16 @@ private:
     void logStats() const;
     void logConfig() const;
 
+    // IPC: yeni çocuğun socket ucunu bağlar, HELLO ve log geçmişini gönderir.
+    void attachIpc();
+    void detachIpc();
+    void serviceIpc(short revents);
+    void onIpcLine(const std::string &line);
+    void sendLogRecord(const LogRecord &rec);
+
+    // Heartbeat zaman aşımını denetler; gerekirse uygulamayı öldürür.
+    void checkHeartbeat();
+
     const Options &opt_;
     ChildProcess child_;
 
@@ -67,6 +84,17 @@ private:
     double lastChildUptime_ = 0.0;
     ExitStatus lastStatus_;
     std::string lastExit_ = "-";
+
+    // IPC / heartbeat durumu (her yeni çocukta sıfırlanır)
+    IpcChannel ipc_;
+    bool hbArmed_ = false;      // ilk heartbeat geldi mi
+    bool hbWarned_ = false;     // gecikme uyarısı bu sessizlikte verildi mi
+    bool watchdogFired_ = false;
+    double lastHb_ = 0.0;
+    long lastHbSeq_ = -1;
+    unsigned long hbCount_ = 0; // bu örnekten gelen heartbeat
+    unsigned long hbTotal_ = 0; // tüm örneklerden
+    int watchdogKills_ = 0;
 };
 
 } // namespace rw

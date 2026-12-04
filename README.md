@@ -86,6 +86,8 @@ Tümü için `reflexwall-supervisor --help`. Sık kullanılanlar:
 | `--startup-grace <sn>` | 10 | Bu süreden önce ölen süreç "açılışta çöktü" sayılır |
 | `--max-restarts <n>` | 0 (sınırsız) | Yeniden başlatma sınırı |
 | `--once` | – | Hiç yeniden başlatma (test için) |
+| `--heartbeat-timeout <sn>` | 5 | İlk heartbeat'ten sonra bu kadar sessizlik = donmuş; 0 = kapalı |
+| `--no-ipc` | – | socketpair açma (heartbeat ve arayüz logu da kapanır) |
 | `--log-level <seviye>` | info | `debug｜info｜warn｜error` |
 | `--log-file <yol>` | – | Logu ayrıca dosyaya ekler |
 
@@ -97,13 +99,48 @@ pkill -SEGV appreflexwallApp
 journalctl -fu reflexwall-supervisor
 ```
 
-## IPC / heartbeat (henüz yok)
+## IPC / heartbeat
 
-Uygulamanın "yaşıyorum" mesajı göndereceği kanal bu sürümde **yok**. Eklenince
-yeri `Supervisor::waitForChildExit()` döngüsüdür: oraya "son heartbeat'ten beri
-X saniye geçti" kontrolü konup, takılan (donmuş ama ölmemiş) uygulama
-`stopChild()` ile öldürülebilir. Döngü zaten her 250 ms'de bir uyanıyor, ek bir
-zamanlayıcı gerekmez.
+`waitpid()` yalnızca **ölen** süreci görür. Donmuş ama yaşayan bir uygulamayı
+(GUI thread'i kilitlenmiş, `kill -STOP` yemiş) yakalamak için heartbeat var.
+
+**Mekanizma: `socketpair(AF_UNIX, SOCK_STREAM)`.** fork'tan önce açılır; bir ucu
+supervisor'da kalır, diğeri çocukta `dup2` ile **fd 3**'e taşınır ve exec'ten
+sağ çıkar (stdout pipe'ı ile aynı miras mantığı). Uygulama numarayı
+`REFLEXWALL_IPC_FD=3` ortam değişkeninden öğrenir. Pipe yerine socketpair
+seçildi çünkü kanal çift yönlü: tek fd ile hem heartbeat gelir hem ACK/log gider.
+
+```
+systemd ── supervisor ──fork/exec──► appreflexwallApp
+              ▲  pipe  (stdout/stderr) ───┘        app → sup   tek yönlü
+              ▲▼ socketpair (fd 3)                 app ⇄ sup   çift yönlü
+```
+
+Protokol satır tabanlı, alanlar sekmeyle ayrılır:
+
+| Yön | Mesaj | Anlamı |
+|---|---|---|
+| app → sup | `HB <sıra>` | Saniyede bir, **GUI thread'inden** |
+| sup → app | `HELLO <sup_pid> <yeniden_başlatma> <zaman_aşımı_ms>` | Bağlantı kurulunca |
+| sup → app | `ACK <sıra> <saat>` | Her HB'ye cevap; arayüz RTT hesaplar |
+| sup → app | `LOG <saat> <seviye> <etiket> <metin>` | Her log satırı; açılışta son 60 satır |
+
+Kurallar:
+
+- Watchdog **ilk heartbeat'ten sonra** kurulur: Qt'nin açılması yavaş olsa da
+  uygulama açılırken öldürülmez. IPC kullanmayan bir programda (`--exec /bin/sleep`)
+  hiç kurulmaz.
+- `--heartbeat-timeout`'un yarısında uyarı, tamamında `SIGKILL`. SIGTERM değil,
+  çünkü donmuş süreç kendi SIGTERM işleyicisini çalıştıramaz; SIGKILL'i çekirdek
+  uygular.
+- Socket'e yazma **bloklamaz** (her iki tarafta da `O_NONBLOCK`). Donmuş uygulama
+  okumayı bırakınca socket tamponu dolar; bloklayan bir `write()` supervisor'ı da
+  dondururdu ve öldürecek kimse kalmazdı.
+- Heartbeat **GUI thread'inden** gönderilir. Ayrı bir thread'den gönderilseydi
+  arayüz donduğunda da "yaşıyorum" demeye devam ederdi.
+
+Elle deneme: `kill -STOP $(pidof appreflexwallApp)` ya da arayüzdeki
+**"TEST: arayüzü 8 sn dondur"** düğmesi (GUI thread'ini gerçekten kilitler).
 
 ## Derleme
 

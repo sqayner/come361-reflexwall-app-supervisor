@@ -33,6 +33,11 @@ struct ExitStatus {
 //
 // Çocuk kendi süreç grubuna alınır (setpgid): terminalden gelen Ctrl+C yalnızca
 // supervisor'a ulaşır, uygulamayı durdurma kararını her zaman supervisor verir.
+//
+// IPC: fork'tan önce bir socketpair(AF_UNIX) açılır. Bir ucu supervisor'da
+// kalır, diğeri çocukta fd 3'e taşınır ve exec'ten sağ çıkar. Uygulama hangi
+// fd'yi kullanacağını REFLEXWALL_IPC_FD ortam değişkeninden öğrenir. Pipe ile
+// aynı miras mantığı, tek farkı çift yönlü olması.
 class ChildProcess {
 public:
     ChildProcess() = default;
@@ -48,6 +53,12 @@ public:
 
     // Çocuğun çıktı pipe'ının okuma ucu; kapanmışsa -1.
     int outputFd() const { return outFd_; }
+
+    // socketpair'in supervisor ucunu devralır (bir kez). IPC kapalıysa -1.
+    int takeIpcFd();
+
+    // Uygulamanın exec'ten sonra IPC için kullandığı fd numarası.
+    static constexpr int kChildIpcFd = 3;
 
     // Pipe'ta hazır olan veriyi okur ve tam satırları loglar.
     // Pipe kapandığında (EOF) false döner.
@@ -65,6 +76,7 @@ private:
 
     pid_t pid_ = -1;
     int outFd_ = -1;
+    int ipcFd_ = -1;
     std::string pending_; // pipe'tan gelen yarım satır
 };
 

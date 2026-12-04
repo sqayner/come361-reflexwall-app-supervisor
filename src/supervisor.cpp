@@ -6,6 +6,9 @@
 #include <cmath>
 #include <cstring>
 
+#include <cstdlib>
+#include <string>
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -38,6 +41,38 @@ double monotonic()
 // yalnızca "kaçan" bir SIGCHLD olsa bile çocuğun en geç ne kadar sonra
 // toplanacağını belirler.
 constexpr int kPollIntervalMs = 250;
+
+// "SS:DD:ss.mmm" biçiminde yerel saat; ACK mesajında supervisor'ın saatini
+// arayüze göstermek için.
+std::string clockNow()
+{
+    struct timespec ts {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tmv {};
+    localtime_r(&ts.tv_sec, &tmv);
+    char buf[32];
+    const size_t n = strftime(buf, sizeof buf, "%H:%M:%S", &tmv);
+    snprintf(buf + n, sizeof buf - n, ".%03ld", ts.tv_nsec / 1000000);
+    return buf;
+}
+
+std::string trimmed(const char *s)
+{
+    std::string out(s);
+    while (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+// Kabuk geleneği: normal çıkışta çıkış kodu, sinyalle ölümde 128 + sinyal.
+int shellExitCode(const ExitStatus &st)
+{
+    if (st.kind == ExitStatus::Kind::Exited)
+        return st.code;
+    if (st.kind == ExitStatus::Kind::Signalled)
+        return 128 + st.signal;
+    return 0;
+}
 
 } // namespace
 
@@ -119,8 +154,14 @@ Supervisor::Event Supervisor::processPendingSignals()
 Supervisor::Event Supervisor::waitForChildExit()
 {
     for (;;) {
-        struct pollfd fds[2];
+        // Tek bir poll() üç kaynağı birden bekler:
+        //   self-pipe  : sinyaller (SIGTERM, SIGCHLD, ...)
+        //   çıktı pipe : uygulamanın stdout/stderr'i
+        //   socketpair : heartbeat (gelen) ve log/ACK (giden)
+        struct pollfd fds[3];
         int nfds = 0;
+        int outIdx = -1;
+        int ipcIdx = -1;
 
         fds[nfds].fd = g_sigPipe[0];
         fds[nfds].events = POLLIN;
@@ -129,8 +170,17 @@ Supervisor::Event Supervisor::waitForChildExit()
 
         const int outFd = child_.outputFd();
         if (outFd >= 0) {
+            outIdx = nfds;
             fds[nfds].fd = outFd;
             fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            ++nfds;
+        }
+
+        if (ipc_.isOpen()) {
+            ipcIdx = nfds;
+            fds[nfds].fd = ipc_.fd();
+            fds[nfds].events = static_cast<short>(POLLIN | (ipc_.wantsWrite() ? POLLOUT : 0));
             fds[nfds].revents = 0;
             ++nfds;
         }
@@ -141,10 +191,17 @@ Supervisor::Event Supervisor::waitForChildExit()
             // Döngüyü döndürmeye devam et; reap yine de çalışır.
         }
 
-        if (outFd >= 0 && nfds == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)))
+        if (outIdx >= 0 && (fds[outIdx].revents & (POLLIN | POLLHUP | POLLERR)))
             child_.drainOutput();
 
+        if (ipcIdx >= 0)
+            serviceIpc(fds[ipcIdx].revents);
+
         const Event sigEvent = processPendingSignals();
+
+        // Döngü en geç 250 ms'de bir uyandığı için ayrı bir zamanlayıcıya
+        // gerek yok: heartbeat denetimi her turda yapılır.
+        checkHeartbeat();
 
         const ExitStatus st = child_.reap();
         if (st.kind != ExitStatus::Kind::Running) {
@@ -153,10 +210,17 @@ Supervisor::Event Supervisor::waitForChildExit()
             lastStatus_ = st;
             lastExit_ = st.describe();
 
-            // Çocuğun son çıktısını da loga al.
+            // Çocuğun son çıktısını da loga al, sonra IPC'yi kapat: ölü
+            // uygulamaya log göndermenin anlamı yok. Bu satırlar log geçmişinde
+            // kalır ve bir SONRAKİ örnek açılınca onun arayüzünde görünür.
             child_.drainOutput();
+            detachIpc();
 
-            if (st.isCrash()) {
+            if (watchdogFired_) {
+                RW_LOG_ERROR("uygulama donduğu için öldürüldü (heartbeat zaman aşımı): %s "
+                             "(çalışma süresi %.1f sn)",
+                             lastExit_.c_str(), lastChildUptime_);
+            } else if (st.isCrash()) {
                 RW_LOG_ERROR("uygulama çöktü: %s (çalışma süresi %.1f sn)",
                              lastExit_.c_str(), lastChildUptime_);
             } else if (st.isClean()) {
@@ -241,6 +305,7 @@ void Supervisor::stopChild()
             lastStatus_ = st;
             lastExit_ = st.describe();
             child_.drainOutput();
+            detachIpc();
             RW_LOG_INFO("uygulama durdu: %s (çalışma süresi %.1f sn)",
                         lastExit_.c_str(), lastChildUptime_);
             return;
@@ -304,6 +369,14 @@ void Supervisor::logConfig() const
                 opt_.restartDelay, opt_.maxBackoff,
                 opt_.once ? "tek sefer (--once)"
                           : (opt_.maxRestarts > 0 ? "sınırlı" : "sınırsız"));
+    if (!opt_.ipc)
+        RW_LOG_INFO("IPC            : kapalı (--no-ipc)");
+    else if (opt_.heartbeatTimeout > 0.0)
+        RW_LOG_INFO("IPC            : socketpair -> uygulamada fd %d; heartbeat zaman aşımı %.1f sn",
+                    ChildProcess::kChildIpcFd, opt_.heartbeatTimeout);
+    else
+        RW_LOG_INFO("IPC            : socketpair -> uygulamada fd %d; heartbeat denetimi kapalı",
+                    ChildProcess::kChildIpcFd);
     if (!opt_.logFile.empty())
         RW_LOG_INFO("log dosyası    : %s", opt_.logFile.c_str());
 }
@@ -316,6 +389,125 @@ void Supervisor::logStats() const
                 up,
                 child_.running() ? "çalışıyor" : "çalışmıyor",
                 restarts_, childUptimeTotal_, lastExit_.c_str());
+    RW_LOG_INFO("durum: heartbeat toplam %lu (bu örnek %lu), donma nedeniyle öldürme %d, "
+                "IPC'de atılan satır %llu",
+                hbTotal_, hbCount_, watchdogKills_,
+                static_cast<unsigned long long>(ipc_.droppedLines()));
+}
+
+// ---------------------------------------------------------------- IPC
+
+void Supervisor::sendLogRecord(const LogRecord &rec)
+{
+    // LOG <saat> <SEVİYE> <etiket> <metin>
+    ipc_.sendLine("LOG\t" + rec.time + "\t" + trimmed(logLevelName(rec.level)) + "\t"
+                  + rec.tag + "\t" + rec.text);
+}
+
+void Supervisor::attachIpc()
+{
+    hbArmed_ = false;
+    hbWarned_ = false;
+    watchdogFired_ = false;
+    hbCount_ = 0;
+    lastHbSeq_ = -1;
+
+    const int fd = child_.takeIpcFd();
+    if (fd < 0)
+        return;
+    ipc_.attach(fd);
+
+    // HELLO <sup_pid> <yeniden_başlatma> <zaman_aşımı_ms>
+    char hello[96];
+    snprintf(hello, sizeof hello, "HELLO\t%d\t%d\t%d", static_cast<int>(getpid()), restarts_,
+             static_cast<int>(opt_.heartbeatTimeout * 1000.0));
+    ipc_.sendLine(hello);
+
+    // Log geçmişi: yeni arayüz, açılmadan önce olanları (bir önceki örneğin
+    // neden öldüğü dahil) hemen görsün.
+    for (const auto &rec : Logger::instance().backlog())
+        sendLogRecord(rec);
+}
+
+void Supervisor::detachIpc()
+{
+    ipc_.close();
+}
+
+void Supervisor::serviceIpc(short revents)
+{
+    if (revents & (POLLIN | POLLHUP | POLLERR)) {
+        const bool open = ipc_.readLines([this](const std::string &line) { onIpcLine(line); });
+        if (!open) {
+            // Uygulama kendi ucunu kapattı (genelde ölüyordur; reap birazdan
+            // görecek). Heartbeat kurulmuşsa zaman aşımı yine işler.
+            RW_LOG_DEBUG("IPC: uygulama socket ucunu kapattı");
+            ipc_.close();
+            return;
+        }
+    }
+    if (ipc_.isOpen() && (revents & POLLOUT))
+        ipc_.flush();
+}
+
+void Supervisor::onIpcLine(const std::string &line)
+{
+    // HB <sıra>
+    if (line.compare(0, 3, "HB\t") == 0) {
+        const long seq = strtol(line.c_str() + 3, nullptr, 10);
+        const double now = monotonic();
+
+        if (!hbArmed_) {
+            hbArmed_ = true;
+            if (opt_.heartbeatTimeout > 0.0)
+                RW_LOG_INFO("ilk heartbeat alındı (#%ld): uygulama %.1f sn'de hazır, "
+                            "watchdog kuruldu (zaman aşımı %.1f sn)",
+                            seq, now - childStart_, opt_.heartbeatTimeout);
+            else
+                RW_LOG_INFO("ilk heartbeat alındı (#%ld): uygulama %.1f sn'de hazır",
+                            seq, now - childStart_);
+        } else if (hbWarned_) {
+            RW_LOG_INFO("heartbeat yeniden geldi (#%ld), %.1f sn sessizlikten sonra",
+                        seq, now - lastHb_);
+        }
+
+        hbWarned_ = false;
+        lastHb_ = now;
+        lastHbSeq_ = seq;
+        ++hbCount_;
+        ++hbTotal_;
+
+        // ACK <sıra> <supervisor saati>
+        ipc_.sendLine("ACK\t" + std::to_string(seq) + "\t" + clockNow());
+        RW_LOG_DEBUG("heartbeat #%ld", seq);
+        return;
+    }
+
+    RW_LOG_WARN("IPC: tanınmayan mesaj: '%.80s'", line.c_str());
+}
+
+void Supervisor::checkHeartbeat()
+{
+    if (opt_.heartbeatTimeout <= 0.0 || !hbArmed_ || watchdogFired_ || !child_.running())
+        return;
+
+    const double silent = monotonic() - lastHb_;
+
+    if (!hbWarned_ && silent >= opt_.heartbeatTimeout / 2.0) {
+        hbWarned_ = true;
+        RW_LOG_WARN("heartbeat gecikiyor: %.1f sn'dir sinyal yok (son #%ld)", silent, lastHbSeq_);
+    }
+
+    if (silent >= opt_.heartbeatTimeout) {
+        watchdogFired_ = true;
+        ++watchdogKills_;
+        RW_LOG_ERROR("heartbeat zaman aşımı: %.1f sn'dir sinyal yok (son #%ld) -> "
+                     "uygulama donmuş sayılıyor, SIGKILL (pid %d)",
+                     silent, lastHbSeq_, static_cast<int>(child_.pid()));
+        // SIGKILL çekirdek tarafından uygulanır: donmuş, hatta SIGSTOP ile
+        // durdurulmuş bir süreç bile bunu engelleyemez.
+        child_.sendSignal(SIGKILL);
+    }
 }
 
 int Supervisor::run()
@@ -327,6 +519,13 @@ int Supervisor::run()
         RW_LOG_ERROR("%s", error.c_str());
         return 1;
     }
+
+    // Her log satırı, bağlı bir uygulama varsa socket üzerinden onun
+    // arayüzüne de gider.
+    Logger::instance().setSink([this](const LogRecord &rec) {
+        if (ipc_.isOpen())
+            sendLogRecord(rec);
+    });
 
     RW_LOG_INFO("reflexwall-supervisor başladı (pid %d)", static_cast<int>(getpid()));
     logConfig();
@@ -351,6 +550,7 @@ int Supervisor::run()
         }
 
         childStart_ = monotonic();
+        attachIpc();
         RW_LOG_INFO("uygulama çalışıyor (pid %d)%s", static_cast<int>(child_.pid()),
                     restarts_ > 0 ? " [yeniden başlatma]" : "");
 
@@ -366,6 +566,9 @@ int Supervisor::run()
         }
 
         if (opt_.once) {
+            // Tek seferlik çalıştırmada uygulamanın sonucu dışarı yansısın:
+            // betikler ve testler supervisor'ın çıkış kodundan anlayabilsin.
+            exitCode = shellExitCode(lastStatus_);
             RW_LOG_INFO("--once verildi: yeniden başlatılmıyor");
             break;
         }
@@ -398,6 +601,7 @@ int Supervisor::run()
     stopChild();
     logStats();
     RW_LOG_INFO("reflexwall-supervisor çıkıyor (kod %d)", exitCode);
+    Logger::instance().setSink(nullptr); // Supervisor yok olmadan önce
     return exitCode;
 }
 

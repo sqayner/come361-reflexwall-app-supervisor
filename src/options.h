@@ -31,6 +31,16 @@ struct Options {
     // Durdurma: SIGTERM'den sonra bu kadar saniye beklenir, sonra SIGKILL.
     double stopTimeout = 5.0;
 
+    // IPC: uygulamaya fork'tan önce açılan socketpair'in bir ucu fd 3 olarak
+    // verilir (REFLEXWALL_IPC_FD=3). Heartbeat ve arayüze log akışı buradan.
+    bool ipc = true;
+
+    // Heartbeat zaman aşımı: uygulama ilk heartbeat'ini gönderdikten sonra bu
+    // kadar saniye sessiz kalırsa donmuş sayılır ve öldürülür. 0 = kapalı.
+    // waitpid() yalnızca ÖLEN süreci görür; donmuş ama yaşayan süreci ancak
+    // heartbeat yakalar.
+    double heartbeatTimeout = 5.0;
+
     // Loglama.
     std::string logFile;
     LogLevel logLevel = LogLevel::Info;
